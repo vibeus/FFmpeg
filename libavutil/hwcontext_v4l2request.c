@@ -29,6 +29,7 @@
 #include <libudev.h>
 
 #include "avassert.h"
+#include "avstring.h"
 #include "hwcontext_drm.h"
 #include "hwcontext_internal.h"
 #include "hwcontext_v4l2request_internal.h"
@@ -51,6 +52,7 @@ typedef struct V4L2RequestVideoDecoder {
 } V4L2RequestVideoDecoder;
 
 typedef struct V4L2RequestDeviceContext {
+    char *device;
     V4L2RequestVideoDecoder *decoders;
     int nb_decoders;
 } V4L2RequestDeviceContext;
@@ -203,6 +205,7 @@ static void v4l2request_device_uninit(AVHWDeviceContext *hwdev)
 {
     V4L2RequestDeviceContext *hwctx = hwdev->hwctx;
 
+    av_freep(&hwctx->device);
     av_freep(&hwctx->decoders);
     hwctx->nb_decoders = 0;
 }
@@ -215,9 +218,12 @@ static int v4l2request_device_create(AVHWDeviceContext *hwdev, const char *devic
     hwctx->decoders = NULL;
     hwctx->nb_decoders = 0;
 
-    // TODO: enumerate V4L2 Request API capable video decoders
-    //       and fill hwctx->decoders and hwctx->nb_decoders,
-    //       limit to decoders for the media 'device' when specified
+    // An optional selector may be a media device path or "driver:<name>".
+    if (device) {
+        hwctx->device = av_strdup(device);
+        if (!hwctx->device)
+            return AVERROR(ENOMEM);
+    }
 
     return 0;
 }
@@ -551,8 +557,10 @@ static int v4l2request_probe_video_devices(AVHWFramesContext *hwfc,
 {
     AVV4L2RequestFramesContext *fctx = hwfc->hwctx;
     AVV4L2RequestFramesContextInternal *fctxi = fctx->internal;
+    const V4L2RequestDeviceContext *hwctx = hwfc->device_ctx->hwctx;
     struct media_device_info device_info;
     struct media_v2_topology topology = {0};
+    const char *driver;
     struct media_v2_interface *interfaces;
     struct udev_device *device;
     const char *path;
@@ -561,6 +569,10 @@ static int v4l2request_probe_video_devices(AVHWFramesContext *hwfc,
 
     if (ioctl(fctxi->media_fd, MEDIA_IOC_DEVICE_INFO, &device_info) < 0)
         return AVERROR(errno);
+
+    if (hwctx->device && av_strstart(hwctx->device, "driver:", &driver) &&
+        strncmp(driver, (const char *)device_info.driver, sizeof(device_info.driver)))
+        return AVERROR(ENODEV);
 
     if (ioctl(fctxi->media_fd, MEDIA_IOC_G_TOPOLOGY, &topology) < 0) {
         ret = AVERROR(errno);
@@ -627,8 +639,11 @@ static int v4l2request_probe_media_device(AVHWFramesContext *hwfc,
     const char *path;
     int ret;
 
+    const V4L2RequestDeviceContext *hwctx = hwfc->device_ctx->hwctx;
+
     path = udev_device_get_devnode(device);
-    if (!path)
+    if (!path || (hwctx->device && !av_strstart(hwctx->device, "driver:", NULL) &&
+                  strcmp(hwctx->device, path)))
         return AVERROR(ENODEV);
 
     // Open enumerated media device
