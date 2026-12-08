@@ -24,8 +24,9 @@
 #include "hwconfig.h"
 #include "internal.h"
 #include "v4l2_request.h"
+#include "v4l2_request_hevc_compat.h"
 
-#define V4L2_HEVC_CONTROLS_MAX 6
+#define V4L2_HEVC_CONTROLS_MAX 8
 
 typedef struct V4L2RequestContextHEVC {
     V4L2RequestContext base;
@@ -34,6 +35,8 @@ typedef struct V4L2RequestContextHEVC {
     unsigned int max_slice_params;
     unsigned int max_entry_point_offsets;
     bool has_scaling_matrix;
+    unsigned int max_st_rps;
+    unsigned int max_lt_rps;
 } V4L2RequestContextHEVC;
 
 typedef struct V4L2RequestControlsHEVC {
@@ -42,6 +45,8 @@ typedef struct V4L2RequestControlsHEVC {
     struct v4l2_ctrl_hevc_pps pps;
     struct v4l2_ctrl_hevc_decode_params decode_params;
     struct v4l2_ctrl_hevc_scaling_matrix scaling_matrix;
+    struct v4l2_ctrl_hevc_ext_sps_st_rps st_rps[HEVC_MAX_SHORT_TERM_REF_PIC_SETS];
+    struct v4l2_ctrl_hevc_ext_sps_lt_rps lt_rps[HEVC_MAX_LONG_TERM_REF_PICS];
     struct v4l2_ctrl_hevc_slice_params slice_params;
     struct v4l2_ctrl_hevc_slice_params *frame_slice_params;
     unsigned int allocated_slice_params;
@@ -360,6 +365,45 @@ static void fill_sps(struct v4l2_ctrl_hevc_sps *ctrl, const HEVCContext *h)
         ctrl->flags |= V4L2_HEVC_SPS_FLAG_STRONG_INTRA_SMOOTHING_ENABLED;
 }
 
+static int fill_st_rps(struct v4l2_ctrl_hevc_ext_sps_st_rps *control,
+                      const ShortTermRPS *rps)
+{
+    int num_negative = rps->num_negative_pics;
+    int num_positive = rps->num_delta_pocs - num_negative;
+    int previous = 0;
+
+    if (num_negative > FF_ARRAY_ELEMS(control->delta_poc_s0_minus1) ||
+        num_positive < 0 || num_positive > FF_ARRAY_ELEMS(control->delta_poc_s1_minus1))
+        return AVERROR_INVALIDDATA;
+
+    /* Submit the decoded SPS sets in their equivalent explicit form. */
+    *control = (struct v4l2_ctrl_hevc_ext_sps_st_rps) {
+        .num_negative_pics = num_negative,
+        .num_positive_pics = num_positive,
+        .used_by_curr_pic = rps->used,
+    };
+
+    for (int i = 0; i < num_negative; i++) {
+        int delta = previous - rps->delta_poc[i] - 1;
+        if (delta < 0 || delta > UINT16_MAX)
+            return AVERROR_INVALIDDATA;
+        control->delta_poc_s0_minus1[i] = delta;
+        previous = rps->delta_poc[i];
+    }
+
+    previous = 0;
+    for (int i = 0; i < num_positive; i++) {
+        int poc = rps->delta_poc[num_negative + i];
+        int delta = poc - previous - 1;
+        if (delta < 0 || delta > UINT16_MAX)
+            return AVERROR_INVALIDDATA;
+        control->delta_poc_s1_minus1[i] = delta;
+        previous = poc;
+    }
+
+    return 0;
+}
+
 static int v4l2_request_hevc_start_frame(AVCodecContext *avctx,
                                          av_unused const AVBufferRef *buf_ref,
                                          av_unused const uint8_t *buffer,
@@ -378,6 +422,30 @@ static int v4l2_request_hevc_start_frame(AVCodecContext *avctx,
         return ret;
 
     fill_sps(&controls->sps, h);
+
+    if (ctx->max_st_rps) {
+        if (sps->nb_st_rps > ctx->max_st_rps)
+            return AVERROR(ENOTSUP);
+
+        for (unsigned int i = 0; i < sps->nb_st_rps; i++) {
+            ret = fill_st_rps(&controls->st_rps[i], &sps->st_rps[i]);
+            if (ret < 0)
+                return ret;
+        }
+    }
+
+    if (ctx->max_lt_rps) {
+        if (sps->num_long_term_ref_pics_sps > ctx->max_lt_rps)
+            return AVERROR(ENOTSUP);
+
+        for (unsigned int i = 0; i < sps->num_long_term_ref_pics_sps; i++) {
+            controls->lt_rps[i] = (struct v4l2_ctrl_hevc_ext_sps_lt_rps) {
+                .lt_ref_pic_poc_lsb_sps = sps->lt_ref_pic_poc_lsb_sps[i],
+                .flags = (sps->used_by_curr_pic_lt & (UINT32_C(1) << i))
+                         ? V4L2_HEVC_EXT_SPS_LT_RPS_FLAG_USED_LT : 0,
+            };
+        }
+    }
 
     fill_decode_params(&controls->decode_params, h);
 
@@ -537,6 +605,22 @@ static int v4l2_request_hevc_queue_decode(AVCodecContext *avctx, bool last_slice
         };
     }
 
+    if (ctx->max_st_rps && controls->sps.num_short_term_ref_pic_sets) {
+        control[count++] = (struct v4l2_ext_control) {
+            .id = V4L2_CID_STATELESS_HEVC_EXT_SPS_ST_RPS,
+            .ptr = controls->st_rps,
+            .size = sizeof(*controls->st_rps) * controls->sps.num_short_term_ref_pic_sets,
+        };
+    }
+
+    if (ctx->max_lt_rps && controls->sps.num_long_term_ref_pics_sps) {
+        control[count++] = (struct v4l2_ext_control) {
+            .id = V4L2_CID_STATELESS_HEVC_EXT_SPS_LT_RPS,
+            .ptr = controls->lt_rps,
+            .size = sizeof(*controls->lt_rps) * controls->sps.num_long_term_ref_pics_sps,
+        };
+    }
+
     if (ctx->max_slice_params && controls->num_slice_params) {
         control[count++] = (struct v4l2_ext_control) {
             .id = V4L2_CID_STATELESS_HEVC_SLICE_PARAMS,
@@ -657,6 +741,13 @@ static int v4l2_request_hevc_post_frames_ctx(AVCodecContext *avctx)
         .id = V4L2_CID_STATELESS_HEVC_SLICE_PARAMS,
     };
 
+    struct v4l2_query_ext_ctrl st_rps = {
+        .id = V4L2_CID_STATELESS_HEVC_EXT_SPS_ST_RPS,
+    };
+    struct v4l2_query_ext_ctrl lt_rps = {
+        .id = V4L2_CID_STATELESS_HEVC_EXT_SPS_LT_RPS,
+    };
+
     ctx->decode_mode = ff_v4l2_request_query_control_default_value(avctx,
                                         V4L2_CID_STATELESS_HEVC_DECODE_MODE);
     if (ctx->decode_mode != V4L2_STATELESS_HEVC_DECODE_MODE_SLICE_BASED &&
@@ -695,6 +786,18 @@ static int v4l2_request_hevc_post_frames_ctx(AVCodecContext *avctx)
         ctx->max_slice_params = FFMAX(slice_params.dims[0], 1);
     else
         ctx->max_slice_params = 0;
+
+    if (!ff_v4l2_request_query_control(avctx, &st_rps)) {
+        if (st_rps.elem_size != sizeof(struct v4l2_ctrl_hevc_ext_sps_st_rps))
+            return AVERROR(ENOTSUP);
+        ctx->max_st_rps = st_rps.dims[0];
+    }
+
+    if (!ff_v4l2_request_query_control(avctx, &lt_rps)) {
+        if (lt_rps.elem_size != sizeof(struct v4l2_ctrl_hevc_ext_sps_lt_rps))
+            return AVERROR(ENOTSUP);
+        ctx->max_lt_rps = lt_rps.dims[0];
+    }
 
     av_log(ctx, AV_LOG_VERBOSE, "%s-based decoder with SLICE_PARAMS=%u, "
            "ENTRY_POINT_OFFSETS=%u and SCALING_MATRIX=%d controls\n",
