@@ -57,7 +57,7 @@ uint64_t ff_v4l2_request_get_capture_timestamp(AVFrame *frame)
         .tv_sec = 0,
         .tv_usec = v4l2_request_frameindex(frame) + 1,
     };
-    return v4l2_timeval_to_ns(&timestamp);
+    return v4l2_request_timeval_to_ns(&timestamp);
 }
 
 int ff_v4l2_request_query_control(AVCodecContext *avctx,
