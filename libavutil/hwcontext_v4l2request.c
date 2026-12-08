@@ -750,6 +750,12 @@ static AVBufferRef *v4l2request_v4l2_buffer_alloc(AVHWFramesContext *hwfc,
     uint8_t num_planes;
     AVBufferRef *ref;
 
+    // A cached capture mapping avoids uncached CPU reads during format conversion.
+    // Keep the driver's normal cache maintenance on every buffer transition.
+    if (format->type == fctxi->capture.format.type &&
+        (fctxi->capture.capabilities & V4L2_BUF_CAP_SUPPORTS_MMAP_CACHE_HINTS))
+        buffers.flags = V4L2_MEMORY_FLAG_NON_COHERENT;
+
     num_planes = V4L2_TYPE_IS_MULTIPLANAR(format->type) ?
                  format->fmt.pix_mp.num_planes : 0;
 
