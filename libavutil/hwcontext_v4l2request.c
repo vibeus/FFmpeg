@@ -67,6 +67,7 @@ typedef struct V4L2RequestFrameDescriptor {
     AVBufferRef *ref;
     uint32_t index;
     int fd[AV_DRM_MAX_PLANES];
+    void *read_map[AV_DRM_MAX_PLANES];
 } V4L2RequestFrameDescriptor;
 
 static const struct {
@@ -820,6 +821,8 @@ static void v4l2request_frame_free(void *opaque, uint8_t *data)
 
     // Close the exported CAPTURE buffer memory planes
     for (int i = 0; i < FF_ARRAY_ELEMS(desc->fd); i++) {
+        if (desc->read_map[i])
+            munmap(desc->read_map[i], desc->base.objects[i].size);
         if (desc->fd[i] >= 0) {
             close(desc->fd[i]);
             desc->fd[i] = -1;
@@ -828,6 +831,7 @@ static void v4l2request_frame_free(void *opaque, uint8_t *data)
 
     // Return the CAPTURE buffer to the frames context CAPTURE pool
     av_buffer_unref(&desc->ref);
+    av_free(data);
 }
 
 static AVBufferRef *v4l2request_frame_alloc(void *opaque, size_t size)
@@ -887,6 +891,19 @@ static AVBufferRef *v4l2request_frame_alloc(void *opaque, size_t size)
     // Set AVDRMFrameDescriptor based on CAPTURE buffer format
     if (v4l2request_set_drm_descriptor(&desc->base, format) < 0)
         goto fail;
+
+#ifdef V4L2_PIX_FMT_AV1_FRAME
+    // Keep AV1 CAPTURE mappings for the lifetime of the exported pool slot.
+    // CPU access is still synchronized separately on each map and unmap.
+    if (fctx->pixelformat == V4L2_PIX_FMT_AV1_FRAME) {
+        for (int i = 0; i < desc->base.nb_objects; i++) {
+            void *addr = mmap(NULL, desc->base.objects[i].size, PROT_READ,
+                              MAP_SHARED, desc->fd[i], 0);
+            if (addr != MAP_FAILED)
+                desc->read_map[i] = addr;
+        }
+    }
+#endif
 
     return ref;
 
@@ -1004,6 +1021,7 @@ typedef struct V4L2RequestMapping {
     // Address and length of each mmap()ed region.
     int nb_regions;
     int object[AV_DRM_MAX_PLANES];
+    int transient[AV_DRM_MAX_PLANES];
     void *address[AV_DRM_MAX_PLANES];
     size_t length[AV_DRM_MAX_PLANES];
 } V4L2RequestMapping;
@@ -1018,7 +1036,8 @@ static void v4l2request_unmap_frame(AVHWFramesContext *hwfc,
             .flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ,
         };
         ioctl(map->object[i], DMA_BUF_IOCTL_SYNC, &sync);
-        munmap(map->address[i], map->length[i]);
+        if (map->transient[i])
+            munmap(map->address[i], map->length[i]);
     }
 
     av_free(map);
@@ -1028,6 +1047,10 @@ static int v4l2request_map_frame(AVHWFramesContext *hwfc,
                                  AVFrame *dst, const AVFrame *src)
 {
     const AVDRMFrameDescriptor *desc = (AVDRMFrameDescriptor *)src->data[0];
+    const V4L2RequestFrameDescriptor *slot = NULL;
+    if (hwfc->pool == ffhwframesctx(hwfc)->pool_internal && src->buf[0] && src->data[0] == src->buf[0]->data &&
+        src->buf[0]->size == sizeof(*slot))
+        slot = (const V4L2RequestFrameDescriptor *)src->buf[0]->data;
     struct dma_buf_sync sync = {
         .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ,
     };
@@ -1041,8 +1064,12 @@ static int v4l2request_map_frame(AVHWFramesContext *hwfc,
 
     av_assert0(desc->nb_objects <= AV_DRM_MAX_PLANES);
     for (i = 0; i < desc->nb_objects; i++) {
-        addr = mmap(NULL, desc->objects[i].size, PROT_READ, MAP_SHARED,
-                    desc->objects[i].fd, 0);
+        addr = slot ? slot->read_map[i] : NULL;
+        if (!addr) {
+            addr = mmap(NULL, desc->objects[i].size, PROT_READ, MAP_SHARED,
+                        desc->objects[i].fd, 0);
+            map->transient[i] = 1;
+        }
         if (addr == MAP_FAILED) {
             ret = AVERROR(errno);
             av_log(hwfc, AV_LOG_ERROR, "Failed to map DRM object %d to memory: %s (%d)\n",
@@ -1059,8 +1086,8 @@ static int v4l2request_map_frame(AVHWFramesContext *hwfc,
          * support the ioctl, in which case its okay to carry on
          */
         ioctl(desc->objects[i].fd, DMA_BUF_IOCTL_SYNC, &sync);
+        map->nb_regions++;
     }
-    map->nb_regions = i;
 
     plane = 0;
     for (i = 0; i < desc->nb_layers; i++) {
@@ -1086,11 +1113,7 @@ static int v4l2request_map_frame(AVHWFramesContext *hwfc,
     return 0;
 
 fail:
-    for (i = 0; i < desc->nb_objects; i++) {
-        if (map->address[i])
-            munmap(map->address[i], map->length[i]);
-    }
-    av_free(map);
+    v4l2request_unmap_frame(hwfc, &(HWMapDescriptor){ .priv = map });
     return ret;
 }
 
