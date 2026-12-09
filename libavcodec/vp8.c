@@ -203,13 +203,14 @@ int update_dimensions(VP8Context *s, int width, int height, int is_vp7)
 
     if (width  != s->avctx->width || ((width+15)/16 != s->mb_width || (height+15)/16 != s->mb_height) && s->macroblocks_base ||
         height != s->avctx->height) {
+        /* Flushing frees macroblocks_base. Remember whether an existing
+         * configuration needs new hardware frames before releasing it. */
+        dim_reset = (s->macroblocks_base != NULL);
         vp8_decode_flush_impl(s->avctx, 1);
 
         ret = ff_set_dimensions(s->avctx, width, height);
         if (ret < 0)
             return ret;
-
-        dim_reset = (s->macroblocks_base != NULL);
     }
 
     if ((s->pix_fmt == AV_PIX_FMT_NONE || dim_reset) &&
