@@ -16,7 +16,11 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#include <sys/ioctl.h>
+
 #include "config.h"
+
+#include "libavutil/hwcontext_v4l2request_internal.h"
 
 #include "hwaccel_internal.h"
 #include "hwconfig.h"
@@ -468,13 +472,37 @@ static int v4l2_request_vp9_end_frame(AVCodecContext *avctx)
 static int v4l2_request_vp9_post_frames_ctx(AVCodecContext *avctx)
 {
     V4L2RequestContextVP9 *ctx = avctx->internal->hwaccel_priv_data;
-
+    const VP9Context *s = avctx->priv_data;
+    const AVHWFramesContext *frames =
+        (const AVHWFramesContext *)ctx->base.frames_ref->data;
+    const AVV4L2RequestFramesContext *fctx = frames->hwctx;
+    struct v4l2_query_ext_ctrl profile = {
+        .id = V4L2_CID_MPEG_VIDEO_VP9_PROFILE,
+    };
     struct v4l2_query_ext_ctrl compressed_hdr = {
         .id = V4L2_CID_STATELESS_VP9_COMPRESSED_HDR,
     };
 
-    // TODO: check V4L2_CID_MPEG_VIDEO_VP9_PROFILE
-    // TODO: check V4L2_CID_MPEG_VIDEO_VP9_LEVEL
+    if (!ff_v4l2_request_query_control(avctx, &profile)) {
+        struct v4l2_querymenu menu = {
+            .id = profile.id,
+            .index = s->s.h.profile,
+        };
+        if (menu.index < profile.minimum || menu.index > profile.maximum ||
+            (profile.type == V4L2_CTRL_TYPE_MENU &&
+             ioctl(ctx->base.fctxi->video_fd, VIDIOC_QUERYMENU, &menu) < 0)) {
+            av_log(avctx, AV_LOG_INFO, "V4L2 VP9 profile %u is not supported\n",
+                   menu.index);
+            return AVERROR(ENOSYS);
+        }
+    }
+
+    // Format negotiation can choose a lower-depth CAPTURE fallback.
+    if (fctx->bit_depth < s->s.h.bpp) {
+        av_log(avctx, AV_LOG_INFO, "V4L2 VP9 cannot preserve %u-bit output\n",
+               s->s.h.bpp);
+        return AVERROR(ENOSYS);
+    }
 
     if (!ff_v4l2_request_query_control(avctx, &compressed_hdr))
         ctx->has_compressed_hdr = true;
