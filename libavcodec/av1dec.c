@@ -706,6 +706,33 @@ static void av1_frame_unref(AV1Frame *f)
     f->coded_lossless = 0;
 }
 
+#if CONFIG_AV1_V4L2REQUEST_HWACCEL
+static void av1_reset_v4l2_request_frames(AVCodecContext *avctx,
+                                         const AV1RawSequenceHeader *seq)
+{
+    AV1DecContext *s = avctx->priv_data;
+    const AVHWFramesContext *frames;
+
+    if (!avctx->hw_frames_ctx)
+        return;
+    frames = (const AVHWFramesContext *)avctx->hw_frames_ctx->data;
+    if (frames->device_ctx->type != AV_HWDEVICE_TYPE_V4L2REQUEST)
+        return;
+    if (frames->width == seq->max_frame_width_minus_1 + 1 &&
+        frames->height == seq->max_frame_height_minus_1 + 1 &&
+        avctx->sw_pix_fmt == get_sw_pixel_format(avctx, seq))
+        return;
+
+    // A new sequence cannot use the previous CAPTURE queue or its references.
+    // The caller has already returned the last pending output of that queue.
+    for (int i = 0; i < FF_ARRAY_ELEMS(s->ref); i++)
+        av1_frame_unref(&s->ref[i]);
+    av1_frame_unref(&s->cur_frame);
+    ff_hwaccel_uninit(avctx);
+    avctx->pix_fmt = AV_PIX_FMT_NONE;
+}
+#endif
+
 static void av1_frame_replace(AV1Frame *dst, const AV1Frame *src)
 {
     av_assert1(dst != src);
@@ -1333,6 +1360,9 @@ static int av1_receive_frame_internal(AVCodecContext *avctx, AVFrame *frame)
 
             s->raw_seq = &obu->obu.sequence_header;
 
+#if CONFIG_AV1_V4L2REQUEST_HWACCEL
+            av1_reset_v4l2_request_frames(avctx, s->raw_seq);
+#endif
             ret = set_context_with_sequence(avctx, s->raw_seq);
             if (ret < 0) {
                 av_log(avctx, AV_LOG_ERROR, "Failed to set context.\n");
