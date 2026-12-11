@@ -21,6 +21,7 @@
 #include "config_components.h"
 
 #include "libavutil/attributes.h"
+#include "libavutil/hwcontext.h"
 #include "libavutil/hdr_dynamic_metadata.h"
 #include "libavutil/film_grain_params.h"
 #include "libavutil/mastering_display_metadata.h"
@@ -705,6 +706,33 @@ static void av1_frame_unref(AV1Frame *f)
     f->coded_lossless = 0;
 }
 
+#if CONFIG_AV1_V4L2REQUEST_HWACCEL
+static void av1_reset_v4l2_request_frames(AVCodecContext *avctx,
+                                         const AV1RawSequenceHeader *seq)
+{
+    AV1DecContext *s = avctx->priv_data;
+    const AVHWFramesContext *frames;
+
+    if (!avctx->hw_frames_ctx)
+        return;
+    frames = (const AVHWFramesContext *)avctx->hw_frames_ctx->data;
+    if (frames->device_ctx->type != AV_HWDEVICE_TYPE_V4L2REQUEST)
+        return;
+    if (frames->width == seq->max_frame_width_minus_1 + 1 &&
+        frames->height == seq->max_frame_height_minus_1 + 1 &&
+        avctx->sw_pix_fmt == get_sw_pixel_format(avctx, seq))
+        return;
+
+    // A new sequence cannot use the previous CAPTURE queue or its references.
+    // The caller has already returned the last pending output of that queue.
+    for (int i = 0; i < FF_ARRAY_ELEMS(s->ref); i++)
+        av1_frame_unref(&s->ref[i]);
+    av1_frame_unref(&s->cur_frame);
+    ff_hwaccel_uninit(avctx);
+    avctx->pix_fmt = AV_PIX_FMT_NONE;
+}
+#endif
+
 static void av1_frame_replace(AV1Frame *dst, const AV1Frame *src)
 {
     av_assert1(dst != src);
@@ -754,6 +782,8 @@ static av_cold int av1_decode_free(AVCodecContext *avctx)
     for (int i = 0; i < FF_ARRAY_ELEMS(s->ref); i++)
         av1_frame_unref(&s->ref[i]);
     av1_frame_unref(&s->cur_frame);
+    av_frame_free(&s->request_pending);
+    av_frame_free(&s->request_next);
     av_buffer_unref(&s->seq_data_ref);
     av_refstruct_unref(&s->seq_ref);
     av_refstruct_unref(&s->header_ref);
@@ -872,6 +902,14 @@ static av_cold int av1_decode_init(AVCodecContext *avctx)
     int ret;
 
     s->avctx = avctx;
+    if (avctx->hw_device_ctx &&
+        ((AVHWDeviceContext *)avctx->hw_device_ctx->data)->type == AV_HWDEVICE_TYPE_V4L2REQUEST &&
+        !(avctx->flags & AV_CODEC_FLAG_LOW_DELAY)) {
+        s->request_pending = av_frame_alloc();
+        s->request_next = av_frame_alloc();
+        if (!s->request_pending || !s->request_next)
+            return AVERROR(ENOMEM);
+    }
     s->pkt = avctx->internal->in_pkt;
     s->pix_fmt = AV_PIX_FMT_NONE;
 
@@ -1279,6 +1317,9 @@ static int get_current_frame(AVCodecContext *avctx)
     return ret;
 }
 
+// Emit the old sequence before get_format can replace its request context.
+enum { AV1_RETURN_PENDING = 1 };
+
 static int av1_receive_frame_internal(AVCodecContext *avctx, AVFrame *frame)
 {
     AV1DecContext *s = avctx->priv_data;
@@ -1305,6 +1346,10 @@ static int av1_receive_frame_internal(AVCodecContext *avctx, AVFrame *frame)
 
         switch (unit->type) {
         case AV1_OBU_SEQUENCE_HEADER:
+            if (s->request_pending && s->request_pending->buf[0]) {
+                s->nb_unit = i;
+                return AV1_RETURN_PENDING;
+            }
             ret = av_buffer_replace(&s->seq_data_ref, unit->data_ref);
             if (ret < 0)
                 goto end;
@@ -1315,6 +1360,9 @@ static int av1_receive_frame_internal(AVCodecContext *avctx, AVFrame *frame)
 
             s->raw_seq = &obu->obu.sequence_header;
 
+#if CONFIG_AV1_V4L2REQUEST_HWACCEL
+            av1_reset_v4l2_request_frames(avctx, s->raw_seq);
+#endif
             ret = set_context_with_sequence(avctx, s->raw_seq);
             if (ret < 0) {
                 av_log(avctx, AV_LOG_ERROR, "Failed to set context.\n");
@@ -1524,6 +1572,10 @@ static int av1_receive_frame(AVCodecContext *avctx, AVFrame *frame)
     do {
         if (!s->current_obu.nb_units) {
             ret = ff_decode_get_packet(avctx, s->pkt);
+            if (ret == AVERROR_EOF && s->request_pending && s->request_pending->buf[0]) {
+                av_frame_move_ref(frame, s->request_pending);
+                return 0;
+            }
             if (ret < 0)
                 return ret;
 
@@ -1540,7 +1592,23 @@ static int av1_receive_frame(AVCodecContext *avctx, AVFrame *frame)
                    s->current_obu.nb_units);
         }
 
-        ret = av1_receive_frame_internal(avctx, frame);
+        ret = av1_receive_frame_internal(avctx, s->request_next ? s->request_next : frame);
+        if (ret == AV1_RETURN_PENDING) {
+            av_frame_move_ref(frame, s->request_pending);
+            return 0;
+        }
+        if (s->request_next && !ret) {
+            // Queue a second CAPTURE request before the framework waits for
+            // the first. The frames keep both capture slots alive until dequeue.
+            if (s->request_pending->buf[0]) {
+                av_frame_move_ref(frame, s->request_pending);
+            } else {
+                ret = AVERROR(EAGAIN);
+            }
+            FFSWAP(AVFrame *, s->request_pending, s->request_next);
+        } else if (s->request_next && ret < 0) {
+            av_frame_unref(s->request_next);
+        }
     } while (ret == AVERROR(EAGAIN));
 
     return ret;
@@ -1555,6 +1623,8 @@ static av_cold void av1_decode_flush(AVCodecContext *avctx)
         av1_frame_unref(&s->ref[i]);
 
     av1_frame_unref(&s->cur_frame);
+    if (s->request_pending) av_frame_unref(s->request_pending);
+    if (s->request_next) av_frame_unref(s->request_next);
     s->operating_point_idc = 0;
     s->nb_unit = s->start_unit = 0;
     s->raw_frame_header = NULL;
@@ -1595,7 +1665,7 @@ const FFCodec ff_av1_decoder = {
     .init                  = av1_decode_init,
     .close                 = av1_decode_free,
     FF_CODEC_RECEIVE_FRAME_CB(av1_receive_frame),
-    .p.capabilities        = AV_CODEC_CAP_DR1,
+    .p.capabilities        = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_DELAY,
     .caps_internal         = FF_CODEC_CAP_INIT_CLEANUP |
                              FF_CODEC_CAP_SKIP_FRAME_FILL_PARAM |
                              FF_CODEC_CAP_USES_PROGRESSFRAMES,

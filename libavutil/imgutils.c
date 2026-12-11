@@ -62,6 +62,15 @@ int image_get_linesize(int width, int plane,
 
     if (width < 0)
         return AVERROR(EINVAL);
+    // NV15 stores four adjacent 10-bit samples in a five-byte group.
+    // Both planes have the same number of groups, with U and V interleaved.
+    if (desc == av_pix_fmt_desc_get(AV_PIX_FMT_NV15)) {
+        const uint64_t packed_width = ((uint64_t)width + 3) / 4 * 5;
+        if (packed_width > INT_MAX)
+            return AVERROR(EINVAL);
+        return plane < 2 ? packed_width : 0;
+    }
+
     s = (max_step_comp == 1 || max_step_comp == 2) ? desc->log2_chroma_w : 0;
     shifted_w = ((width + (1 << s) - 1)) >> s;
     if (shifted_w && max_step > INT_MAX / shifted_w)

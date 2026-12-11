@@ -29,6 +29,7 @@
 #include <libudev.h>
 
 #include "avassert.h"
+#include "avstring.h"
 #include "hwcontext_drm.h"
 #include "hwcontext_internal.h"
 #include "hwcontext_v4l2request_internal.h"
@@ -51,6 +52,7 @@ typedef struct V4L2RequestVideoDecoder {
 } V4L2RequestVideoDecoder;
 
 typedef struct V4L2RequestDeviceContext {
+    char *device;
     V4L2RequestVideoDecoder *decoders;
     int nb_decoders;
 } V4L2RequestDeviceContext;
@@ -65,6 +67,7 @@ typedef struct V4L2RequestFrameDescriptor {
     AVBufferRef *ref;
     uint32_t index;
     int fd[AV_DRM_MAX_PLANES];
+    void *read_map[AV_DRM_MAX_PLANES];
 } V4L2RequestFrameDescriptor;
 
 static const struct {
@@ -203,6 +206,7 @@ static void v4l2request_device_uninit(AVHWDeviceContext *hwdev)
 {
     V4L2RequestDeviceContext *hwctx = hwdev->hwctx;
 
+    av_freep(&hwctx->device);
     av_freep(&hwctx->decoders);
     hwctx->nb_decoders = 0;
 }
@@ -215,9 +219,12 @@ static int v4l2request_device_create(AVHWDeviceContext *hwdev, const char *devic
     hwctx->decoders = NULL;
     hwctx->nb_decoders = 0;
 
-    // TODO: enumerate V4L2 Request API capable video decoders
-    //       and fill hwctx->decoders and hwctx->nb_decoders,
-    //       limit to decoders for the media 'device' when specified
+    // An optional selector may be a media device path or "driver:<name>".
+    if (device) {
+        hwctx->device = av_strdup(device);
+        if (!hwctx->device)
+            return AVERROR(ENOMEM);
+    }
 
     return 0;
 }
@@ -551,8 +558,10 @@ static int v4l2request_probe_video_devices(AVHWFramesContext *hwfc,
 {
     AVV4L2RequestFramesContext *fctx = hwfc->hwctx;
     AVV4L2RequestFramesContextInternal *fctxi = fctx->internal;
+    const V4L2RequestDeviceContext *hwctx = hwfc->device_ctx->hwctx;
     struct media_device_info device_info;
     struct media_v2_topology topology = {0};
+    const char *driver;
     struct media_v2_interface *interfaces;
     struct udev_device *device;
     const char *path;
@@ -561,6 +570,10 @@ static int v4l2request_probe_video_devices(AVHWFramesContext *hwfc,
 
     if (ioctl(fctxi->media_fd, MEDIA_IOC_DEVICE_INFO, &device_info) < 0)
         return AVERROR(errno);
+
+    if (hwctx->device && av_strstart(hwctx->device, "driver:", &driver) &&
+        strncmp(driver, (const char *)device_info.driver, sizeof(device_info.driver)))
+        return AVERROR(ENODEV);
 
     if (ioctl(fctxi->media_fd, MEDIA_IOC_G_TOPOLOGY, &topology) < 0) {
         ret = AVERROR(errno);
@@ -627,8 +640,11 @@ static int v4l2request_probe_media_device(AVHWFramesContext *hwfc,
     const char *path;
     int ret;
 
+    const V4L2RequestDeviceContext *hwctx = hwfc->device_ctx->hwctx;
+
     path = udev_device_get_devnode(device);
-    if (!path)
+    if (!path || (hwctx->device && !av_strstart(hwctx->device, "driver:", NULL) &&
+                  strcmp(hwctx->device, path)))
         return AVERROR(ENODEV);
 
     // Open enumerated media device
@@ -735,6 +751,12 @@ static AVBufferRef *v4l2request_v4l2_buffer_alloc(AVHWFramesContext *hwfc,
     uint8_t num_planes;
     AVBufferRef *ref;
 
+    // A cached capture mapping avoids uncached CPU reads during format conversion.
+    // Keep the driver's normal cache maintenance on every buffer transition.
+    if (format->type == fctxi->capture.format.type &&
+        (fctxi->capture.capabilities & V4L2_BUF_CAP_SUPPORTS_MMAP_CACHE_HINTS))
+        buffers.flags = V4L2_MEMORY_FLAG_NON_COHERENT;
+
     num_planes = V4L2_TYPE_IS_MULTIPLANAR(format->type) ?
                  format->fmt.pix_mp.num_planes : 0;
 
@@ -799,6 +821,8 @@ static void v4l2request_frame_free(void *opaque, uint8_t *data)
 
     // Close the exported CAPTURE buffer memory planes
     for (int i = 0; i < FF_ARRAY_ELEMS(desc->fd); i++) {
+        if (desc->read_map[i])
+            munmap(desc->read_map[i], desc->base.objects[i].size);
         if (desc->fd[i] >= 0) {
             close(desc->fd[i]);
             desc->fd[i] = -1;
@@ -807,6 +831,7 @@ static void v4l2request_frame_free(void *opaque, uint8_t *data)
 
     // Return the CAPTURE buffer to the frames context CAPTURE pool
     av_buffer_unref(&desc->ref);
+    av_free(data);
 }
 
 static AVBufferRef *v4l2request_frame_alloc(void *opaque, size_t size)
@@ -866,6 +891,19 @@ static AVBufferRef *v4l2request_frame_alloc(void *opaque, size_t size)
     // Set AVDRMFrameDescriptor based on CAPTURE buffer format
     if (v4l2request_set_drm_descriptor(&desc->base, format) < 0)
         goto fail;
+
+#ifdef V4L2_PIX_FMT_AV1_FRAME
+    // Keep AV1 CAPTURE mappings for the lifetime of the exported pool slot.
+    // CPU access is still synchronized separately on each map and unmap.
+    if (fctx->pixelformat == V4L2_PIX_FMT_AV1_FRAME) {
+        for (int i = 0; i < desc->base.nb_objects; i++) {
+            void *addr = mmap(NULL, desc->base.objects[i].size, PROT_READ,
+                              MAP_SHARED, desc->fd[i], 0);
+            if (addr != MAP_FAILED)
+                desc->read_map[i] = addr;
+        }
+    }
+#endif
 
     return ref;
 
@@ -983,6 +1021,7 @@ typedef struct V4L2RequestMapping {
     // Address and length of each mmap()ed region.
     int nb_regions;
     int object[AV_DRM_MAX_PLANES];
+    int transient[AV_DRM_MAX_PLANES];
     void *address[AV_DRM_MAX_PLANES];
     size_t length[AV_DRM_MAX_PLANES];
 } V4L2RequestMapping;
@@ -997,7 +1036,8 @@ static void v4l2request_unmap_frame(AVHWFramesContext *hwfc,
             .flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ,
         };
         ioctl(map->object[i], DMA_BUF_IOCTL_SYNC, &sync);
-        munmap(map->address[i], map->length[i]);
+        if (map->transient[i])
+            munmap(map->address[i], map->length[i]);
     }
 
     av_free(map);
@@ -1007,6 +1047,10 @@ static int v4l2request_map_frame(AVHWFramesContext *hwfc,
                                  AVFrame *dst, const AVFrame *src)
 {
     const AVDRMFrameDescriptor *desc = (AVDRMFrameDescriptor *)src->data[0];
+    const V4L2RequestFrameDescriptor *slot = NULL;
+    if (hwfc->pool == ffhwframesctx(hwfc)->pool_internal && src->buf[0] && src->data[0] == src->buf[0]->data &&
+        src->buf[0]->size == sizeof(*slot))
+        slot = (const V4L2RequestFrameDescriptor *)src->buf[0]->data;
     struct dma_buf_sync sync = {
         .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ,
     };
@@ -1020,8 +1064,12 @@ static int v4l2request_map_frame(AVHWFramesContext *hwfc,
 
     av_assert0(desc->nb_objects <= AV_DRM_MAX_PLANES);
     for (i = 0; i < desc->nb_objects; i++) {
-        addr = mmap(NULL, desc->objects[i].size, PROT_READ, MAP_SHARED,
-                    desc->objects[i].fd, 0);
+        addr = slot ? slot->read_map[i] : NULL;
+        if (!addr) {
+            addr = mmap(NULL, desc->objects[i].size, PROT_READ, MAP_SHARED,
+                        desc->objects[i].fd, 0);
+            map->transient[i] = 1;
+        }
         if (addr == MAP_FAILED) {
             ret = AVERROR(errno);
             av_log(hwfc, AV_LOG_ERROR, "Failed to map DRM object %d to memory: %s (%d)\n",
@@ -1038,8 +1086,8 @@ static int v4l2request_map_frame(AVHWFramesContext *hwfc,
          * support the ioctl, in which case its okay to carry on
          */
         ioctl(desc->objects[i].fd, DMA_BUF_IOCTL_SYNC, &sync);
+        map->nb_regions++;
     }
-    map->nb_regions = i;
 
     plane = 0;
     for (i = 0; i < desc->nb_layers; i++) {
@@ -1065,11 +1113,7 @@ static int v4l2request_map_frame(AVHWFramesContext *hwfc,
     return 0;
 
 fail:
-    for (i = 0; i < desc->nb_objects; i++) {
-        if (map->address[i])
-            munmap(map->address[i], map->length[i]);
-    }
-    av_free(map);
+    v4l2request_unmap_frame(hwfc, &(HWMapDescriptor){ .priv = map });
     return ret;
 }
 

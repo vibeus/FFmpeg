@@ -32,13 +32,13 @@ typedef struct AVV4L2RequestFramesContextInternal AVV4L2RequestFramesContextInte
 
 
 /**
- * v4l2_timeval_to_ns - Convert timeval to nanoseconds
+ * v4l2_request_timeval_to_ns - Convert timeval to nanoseconds
  * @tv:		pointer to the timeval variable to be converted
  *
  * Returns the scalar nanosecond representation of the timeval
  * parameter.
  */
-static __inline__ __u64 v4l2_timeval_to_ns(const struct timeval *tv)
+static __inline__ __u64 v4l2_request_timeval_to_ns(const struct timeval *tv)
 {
 	return (__u64)tv->tv_sec * 1000000000ULL + tv->tv_usec * 1000;
 }
